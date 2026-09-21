@@ -7,10 +7,12 @@ from langchain_mistralai import ChatMistralAI
 from tools import web_search, scrape_url
 from dotenv import load_dotenv
 load_dotenv()
+import streamlit as st
 
-# Setup the model first
-llm = ChatMistralAI(model_name="ministral-14b-2512",api_key=os.getenv("MISTRAL_API_KEY"))
-
+llm = ChatMistralAI(
+    model_name="ministral-14b-2512",
+    api_key=st.secrets["MISTRAL_API_KEY"]
+)
 
 # Create 1st agent - search agent
 def build_search_agent():
