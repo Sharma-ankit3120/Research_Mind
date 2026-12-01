@@ -2,6 +2,7 @@ from langchain.tools import tool
 import requests
 from bs4 import BeautifulSoup
 from tavily import TavilyClient
+import re
 import os 
 from dotenv import load_dotenv
 from rich import print
@@ -27,6 +28,19 @@ def web_search(query:str)->str:
         )
 
     return "\n----\n".join(out)
+
+
+def search_research_topic(topic: str) -> str:
+    return web_search.invoke({"query": topic})
+
+
+def scrape_first_search_result(search_results: str) -> str:
+    urls = dict.fromkeys(re.findall(r"URL:\s*(https?://\S+)", search_results))
+    for url in urls:
+        content = scrape_url.invoke({"url": url})
+        if content and not content.startswith("Could not scrape text from URL"):
+            return content
+    return "Could not retrieve article text; the report will use the search snippets."
 
 
 # print(web_search.invoke("Latest news on war"))

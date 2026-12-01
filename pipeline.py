@@ -1,10 +1,16 @@
-from agents import build_search_agent,build_read_agent,writer_chain,critic_chain,llm
+import logging
+
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.messages import HumanMessage, AIMessage
 from langchain_core.prompts import MessagesPlaceholder
+from errors import ConfigurationError, friendly_error_message
+
+logger = logging.getLogger(__name__)
 
 
 def run_research_pipeline(topic:str)-> dict:
+    from agents import writer_chain, critic_chain, llm
+    from tools import search_research_topic, scrape_first_search_result
 
     state = {} # create a local memory
 
@@ -17,12 +23,7 @@ def run_research_pipeline(topic:str)-> dict:
     print("Step 1 - search agent is working")
     print("="*50)
 
-    search_agent = build_search_agent()
-    search_result= search_agent.invoke({
-        "messages" : ["user",f"Find recent , reliable and detailed information about: {topic}"]}
-    )
-
-    state['search_results']= search_result['messages'][-1].content
+    state['search_results'] = search_research_topic(topic)
 
     print("\n Search Results: \n", state['search_results'][:800])
 
@@ -37,16 +38,7 @@ def run_research_pipeline(topic:str)-> dict:
     print("Step 2 - Read agent is scraping top resources")
     print("="*50)
 
-    reader_agent = build_read_agent()
-    reader_result = reader_agent.invoke({
-        "messages": [("user",
-            f"Based on the following search results about '{topic}', "
-            f"pick the most relevant URL and scrape it for deeper content.\n\n"
-            f"Search Results:\n{state['search_results'][:800]}"
-        )]
-        })
-
-    state['scraped_content']= reader_result['messages'][-1].content
+    state['scraped_content'] = scrape_first_search_result(state['search_results'])
 
     print("\n Scraped Content: \n", state['scraped_content'][:800])
 
@@ -62,8 +54,8 @@ def run_research_pipeline(topic:str)-> dict:
     print("="*50)
     
     research_combined = (
-        f"Search Results : \n {state['search_results']} \n\n"
-        f"Detailed Scraped Content: \n {state['scraped_content']}\n"
+        f"Search Results : \n {state['search_results'][:6000]} \n\n"
+        f"Detailed Scraped Content: \n {state['scraped_content'][:3000]}\n"
     )
 
     state["report"] = writer_chain.invoke({
@@ -180,8 +172,9 @@ Research Context:
             chat_history.append(HumanMessage(content=question))
             chat_history.append(AIMessage(content=response.content))
 
-        except Exception as e:
-            print(f"\nError: {str(e)}")
+        except Exception as error:
+            logger.exception("Research chat response failed")
+            print(f"\n{friendly_error_message(error)}")
             
 
     return state
@@ -200,7 +193,13 @@ Research Context:
 
 if __name__ == "__main__":
     topic = input("\n Enter a research topic")
-    run_research_pipeline(topic)
+    try:
+        run_research_pipeline(topic)
+    except ConfigurationError as error:
+        print(f"\nHi! {error}")
+    except Exception as error:
+        logger.exception("Research pipeline failed")
+        print(f"\n{friendly_error_message(error)}")
 
 
 

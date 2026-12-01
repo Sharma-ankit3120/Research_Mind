@@ -9,17 +9,13 @@ Run with:
     streamlit run app.py
 """
 
+import logging
+
 import streamlit as st
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.messages import HumanMessage, AIMessage
 
-from agents import (
-    build_search_agent,
-    build_read_agent,
-    writer_chain,
-    critic_chain,
-    llm,
-)
+from errors import ConfigurationError, friendly_error_message
 
 # ----------------------------------------------------------------------
 # Page config
@@ -30,6 +26,23 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="collapsed",
 )
+
+logger = logging.getLogger(__name__)
+
+try:
+    from agents import (
+        writer_chain,
+        critic_chain,
+        llm,
+    )
+    from tools import search_research_topic, scrape_first_search_result
+except ConfigurationError as error:
+    st.info(f"Hi! {error}", icon=":material/key:")
+    st.stop()
+except Exception as error:
+    logger.exception("App services failed to initialize")
+    st.error(friendly_error_message(error))
+    st.stop()
 
 # ----------------------------------------------------------------------
 # Theme (dark navy / cyan / purple, matching the reference mockup)
@@ -253,8 +266,11 @@ defaults = {
     "scraped_content": None,
     "report": None,
     "feedback": None,
+    "failed_step": None,
+    "pipeline_error": None,
     "chat_history": [],   # list[HumanMessage | AIMessage]
     "chat_display": [],   # list[("user"/"assistant"/"system", text)]
+    "pending_question": "",
 }
 for k, v in defaults.items():
     if k not in st.session_state:
@@ -298,44 +314,83 @@ chat_prompt = ChatPromptTemplate.from_messages(
 chat_chain = chat_prompt | llm
 
 
+def queue_chat_question():
+    st.session_state.pending_question = st.session_state.question_input.strip()
+    st.session_state.question_input = ""
+
+
 # ----------------------------------------------------------------------
 # Pipeline step functions (adapted from run_research_pipeline)
 # ----------------------------------------------------------------------
 def run_search(topic: str) -> str:
-    search_agent = build_search_agent()
-    result = search_agent.invoke(
-        {"messages": [("user", f"Find recent, reliable and detailed information about: {topic}")]}
-    )
-    return result["messages"][-1].content
+    results = search_research_topic(topic)
+    if not results or not results.strip():
+        raise RuntimeError("Web search returned no results.")
+    return results
 
 
-def run_read(topic: str, search_results: str) -> str:
-    reader_agent = build_read_agent()
-    result = reader_agent.invoke(
-        {
-            "messages": [
-                (
-                    "user",
-                    f"Based on the following search results about '{topic}', "
-                    f"pick the most relevant URL and scrape it for deeper content.\n\n"
-                    f"Search Results:\n{search_results[:800]}",
-                )
-            ]
-        }
-    )
-    return result["messages"][-1].content
+def run_read(search_results: str) -> str:
+    return scrape_first_search_result(search_results)
 
 
 def run_write(topic: str, search_results: str, scraped_content: str) -> str:
     research_combined = (
-        f"Search Results:\n{search_results}\n\n"
-        f"Detailed Scraped Content:\n{scraped_content}\n"
+        f"Search Results:\n{search_results[:6000]}\n\n"
+        f"Detailed Scraped Content:\n{scraped_content[:3000]}\n"
     )
-    return writer_chain.invoke({"topic": topic, "research": research_combined})
+    report = writer_chain.invoke({"topic": topic, "research": research_combined})
+    if not report or not report.strip():
+        raise RuntimeError("The writer returned an empty report.")
+    return report
 
 
 def run_critic(report: str) -> str:
-    return critic_chain.invoke({"report": report})
+    feedback = critic_chain.invoke({"report": report})
+    if not feedback or not feedback.strip():
+        raise RuntimeError("The critic returned an empty review.")
+    return feedback
+
+
+def write_and_review(topic: str, search_results: str, scraped_content: str):
+    st.session_state.step = 3
+    with st.spinner("Writing the report..."):
+        st.session_state.report = run_write(topic, search_results, scraped_content)
+
+    st.session_state.step = 4
+    with st.spinner("Critiquing the report..."):
+        st.session_state.feedback = run_critic(st.session_state.report)
+
+    st.session_state.step = len(STEP_LABELS) + 1
+
+
+def continue_from_search_results():
+    st.session_state.running = True
+    st.session_state.failed_step = None
+    st.session_state.pipeline_error = None
+    st.session_state.report = None
+    st.session_state.feedback = None
+
+    try:
+        if not st.session_state.scraped_content:
+            st.session_state.step = 2
+            with st.spinner("Reading and scraping top sources..."):
+                st.session_state.scraped_content = run_read(st.session_state.search_results)
+
+        write_and_review(
+            st.session_state.topic,
+            st.session_state.search_results,
+            st.session_state.scraped_content,
+        )
+        st.session_state.chat_display.append(
+            ("system", "Report ready. Ask a question about the research below.")
+        )
+    except Exception as error:
+        logger.exception("Research continuation failed at step %s", st.session_state.step)
+        st.session_state.failed_step = st.session_state.step
+        st.session_state.pipeline_error = friendly_error_message(error)
+        st.session_state.chat_display.append(("system", st.session_state.pipeline_error))
+    finally:
+        st.session_state.running = False
 
 
 def build_research_context() -> str:
@@ -353,33 +408,41 @@ def build_research_context() -> str:
 def execute_pipeline(topic: str):
     st.session_state.topic = topic
     st.session_state.running = True
+    st.session_state.step = 0
+    st.session_state.search_results = None
+    st.session_state.scraped_content = None
+    st.session_state.report = None
+    st.session_state.feedback = None
+    st.session_state.failed_step = None
+    st.session_state.pipeline_error = None
     st.session_state.chat_display = [
         ("system", "Research pipeline initialized. Running Search \u2192 Read \u2192 Write \u2192 Review...")
     ]
     st.session_state.chat_history = []
 
-    st.session_state.step = 1
-    with st.spinner("Searching the web..."):
-        st.session_state.search_results = run_search(topic)
+    try:
+        st.session_state.step = 1
+        with st.spinner("Searching the web..."):
+            st.session_state.search_results = run_search(topic)
 
-    st.session_state.step = 2
-    with st.spinner("Reading and scraping top sources..."):
-        st.session_state.scraped_content = run_read(topic, st.session_state.search_results)
+        st.session_state.step = 2
+        with st.spinner("Reading and scraping top sources..."):
+            st.session_state.scraped_content = run_read(st.session_state.search_results)
 
-    st.session_state.step = 3
-    with st.spinner("Writing the report..."):
-        st.session_state.report = run_write(
+        write_and_review(
             topic, st.session_state.search_results, st.session_state.scraped_content
         )
 
-    st.session_state.step = 4
-    with st.spinner("Critiquing the report..."):
-        st.session_state.feedback = run_critic(st.session_state.report)
-
-    st.session_state.running = False
-    st.session_state.chat_display.append(
-        ("system", "Report ready. Ask a question about the research below.")
-    )
+        st.session_state.chat_display.append(
+            ("system", "Report ready. Ask a question about the research below.")
+        )
+    except Exception as error:
+        logger.exception("Research pipeline failed at step %s", st.session_state.step)
+        st.session_state.failed_step = st.session_state.step
+        st.session_state.pipeline_error = friendly_error_message(error)
+        st.session_state.chat_display.append(("system", st.session_state.pipeline_error))
+    finally:
+        st.session_state.running = False
 
 
 # ----------------------------------------------------------------------
@@ -443,6 +506,25 @@ with panel_col1:
     st.markdown('<div class="rm-panel-title cyan">REPORT DRAFT</div>', unsafe_allow_html=True)
     if st.session_state.report:
         st.markdown(f'<div class="rm-content">{st.session_state.report}</div>', unsafe_allow_html=True)
+    elif st.session_state.search_results:
+        st.warning(
+            st.session_state.pipeline_error
+            or "The previous run stopped before a report was generated.",
+            title="Research incomplete",
+        )
+        if st.button("Continue from search results", key="continue_from_search"):
+            continue_from_search_results()
+            st.rerun()
+    elif st.session_state.pipeline_error:
+        st.warning(
+            st.session_state.pipeline_error,
+            title="Research stopped before the report was ready",
+        )
+    elif st.session_state.step and not st.session_state.running:
+        st.warning(
+            "The previous run did not finish. Click Go to try the research again.",
+            title="Research incomplete",
+        )
     elif st.session_state.step >= 3:
         st.markdown(
             '<div class="rm-placeholder">Generating comprehensive research report based on '
@@ -457,16 +539,44 @@ with panel_col1:
         )
     st.markdown("</div>", unsafe_allow_html=True)
 
+
 with panel_col2:
     st.markdown('<div class="rm-panel">', unsafe_allow_html=True)
     st.markdown('<div class="rm-panel-title purple">CRITIC REVIEW</div>', unsafe_allow_html=True)
     if st.session_state.feedback:
         st.markdown(f'<div class="rm-content">{st.session_state.feedback}</div>', unsafe_allow_html=True)
+    elif st.session_state.report and st.session_state.running:
+        st.markdown(
+            '<div class="rm-placeholder">Reviewing the completed report...</div>',
+            unsafe_allow_html=True,
+        )
+    elif st.session_state.report:
+        review_message = st.session_state.pipeline_error or (
+            "The review hasn't completed. Retry it without rerunning the research."
+        )
+        st.warning(review_message, title="Review incomplete")
+        if st.button("Retry review", key="retry_review"):
+            st.session_state.running = True
+            try:
+                with st.spinner("Retrying the review..."):
+                    st.session_state.feedback = run_critic(st.session_state.report)
+                st.session_state.failed_step = None
+                st.session_state.pipeline_error = None
+                st.session_state.step = len(STEP_LABELS) + 1
+                st.session_state.chat_display.append(
+                    ("system", "Review ready. The report has been critiqued.")
+                )
+            except Exception as error:
+                logger.exception("Research critic retry failed")
+                st.session_state.failed_step = 4
+                st.session_state.pipeline_error = friendly_error_message(error)
+                st.session_state.chat_display.append(("system", st.session_state.pipeline_error))
+            finally:
+                st.session_state.running = False
+            st.rerun()
     else:
         st.markdown(
-            '<div class="rm-placeholder">Awaiting report completion. Once the draft is ready, '
-            'the critic chain will evaluate the report for accuracy, coherence, and completeness. '
-            'Critical feedback will be displayed here...</div>',
+            '<div class="rm-placeholder">The review will start when the report is ready.</div>',
             unsafe_allow_html=True,
         )
     st.markdown("</div>", unsafe_allow_html=True)
@@ -493,21 +603,27 @@ else:
         else:
             st.markdown(f'<div class="chat-bubble-system">{text}</div>', unsafe_allow_html=True)
 
-chat_col1, chat_col2 = st.columns([5, 1])
-with chat_col1:
-    question = st.text_input(
-        "question",
-        placeholder="Ask a question about the research...",
-        label_visibility="collapsed",
-        disabled=not st.session_state.report,
-        key="question_input",
-    )
-with chat_col2:
-    send_clicked = st.button(
-        "Send", use_container_width=True, disabled=not st.session_state.report
-    )
+with st.form("chat_form", enter_to_submit=True, border=False):
+    chat_col1, chat_col2 = st.columns([5, 1])
+    with chat_col1:
+        question = st.text_input(
+            "question",
+            placeholder="Ask a question about the research...",
+            label_visibility="collapsed",
+            disabled=not st.session_state.report,
+            key="question_input",
+        )
+    with chat_col2:
+        send_clicked = st.form_submit_button(
+            "Send",
+            width="stretch",
+            disabled=not st.session_state.report,
+            on_click=queue_chat_question,
+        )
 
-if send_clicked and question.strip():
+if send_clicked and st.session_state.pending_question:
+    question = st.session_state.pending_question
+    st.session_state.pending_question = ""
     st.session_state.chat_display.append(("user", question))
     try:
         response = chat_chain.invoke(
@@ -520,8 +636,9 @@ if send_clicked and question.strip():
         st.session_state.chat_display.append(("assistant", response.content))
         st.session_state.chat_history.append(HumanMessage(content=question))
         st.session_state.chat_history.append(AIMessage(content=response.content))
-    except Exception as e:
-        st.session_state.chat_display.append(("system", f"Error: {str(e)}"))
+    except Exception as error:
+        logger.exception("Research chat response failed")
+        st.session_state.chat_display.append(("system", friendly_error_message(error)))
     st.rerun()
 
 st.markdown("</div>", unsafe_allow_html=True)

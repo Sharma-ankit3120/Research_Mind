@@ -3,15 +3,39 @@ import os
 from langchain.agents import create_agent
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
-from langchain_mistralai import ChatMistralAI
+from langchain_groq import ChatGroq
 from tools import web_search, scrape_url
 from dotenv import load_dotenv
+from errors import ConfigurationError
 load_dotenv()
 import streamlit as st
+from streamlit.errors import StreamlitSecretNotFoundError
 
-llm = ChatMistralAI(
-    model_name="ministral-14b-2512",
-    api_key=st.secrets["MISTRAL_API_KEY"]
+
+def _get_groq_api_key() -> str:
+    api_key = os.getenv("GROQ_API_KEY")
+    if not api_key:
+        try:
+            api_key = st.secrets.get("GROQ_API_KEY")
+        except StreamlitSecretNotFoundError:
+            api_key = None
+
+    if not api_key:
+        raise ConfigurationError(
+            "Add your Groq API key as GROQ_API_KEY in .env or Streamlit secrets, "
+            "then restart the app."
+        )
+    return api_key
+
+
+llm = ChatGroq(
+    model="openai/gpt-oss-120b",
+    api_key=_get_groq_api_key(),
+    temperature=1,
+    reasoning_effort="low",
+    reasoning_format="hidden",
+    max_tokens=1024,
+    max_retries=2,
 )
 
 # Create 1st agent - search agent
@@ -59,7 +83,7 @@ Be detailed, factual and professional."""),
 
 )
 
-writer_chain = writer_prompt | llm | parser
+writer_chain = writer_prompt | llm.bind(max_tokens=2048) | parser
 
 
 
@@ -90,7 +114,7 @@ One line verdict:
 
 )
 
-critic_chain =  reader_prompt | llm | parser
+critic_chain = reader_prompt | llm | parser
 
 
 
